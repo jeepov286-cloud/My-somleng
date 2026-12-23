@@ -29,7 +29,7 @@ import type {
 import { blobToBase64 } from "../utils/audioDsp";
 import { base64ToBlob, formatDuration } from "../utils/audioStorage";
 import { CREDIT_COSTS } from "../utils/creditsStorage";
-import { apiFetch } from "../utils/apiClient";
+import { apiFetch, readJsonResponse } from "../utils/apiClient";
 
 interface VoiceCloneLabProps {
   lang: AppLang;
@@ -244,7 +244,7 @@ export function VoiceCloneLab({
         body: JSON.stringify({ audioBase64, mimeType }),
       });
 
-      const data = (await res.json()) as Partial<VoiceAnalysisResponse> & { error?: string };
+      const data = await readJsonResponse<Partial<VoiceAnalysisResponse>>(res);
       if (!res.ok || !data.baseVoice) {
         throw new Error(data.error || "Could not analyze voice sample.");
       }
@@ -314,7 +314,7 @@ export function VoiceCloneLab({
           model: "gemini-3.8-flash-tts",
         }),
       });
-      const data = (await res.json()) as Partial<TtsApiResponse> & { error?: string };
+      const data = await readJsonResponse<Partial<TtsApiResponse>>(res);
       if (!res.ok || !data.audioBase64) {
         throw new Error(data.error || "Failed to generate preview.");
       }

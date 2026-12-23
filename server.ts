@@ -3,6 +3,7 @@ import express, { type Request, type RequestHandler } from "express";
 import path from "path";
 import fs from "fs";
 import os from "os";
+import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
 
@@ -32,25 +33,82 @@ const MAX_SAMPLE_AUDIO_BYTES = 8 * 1024 * 1024; // 8MB decoded
 const MACHINE_SETTINGS_DIR = path.join(os.homedir(), ".my-somleng");
 const MACHINE_SETTINGS_FILE = path.join(MACHINE_SETTINGS_DIR, "settings.json");
 
-function loadMachineGeminiApiKey(): string {
+type AiMode = "local" | "gemini";
+
+interface MachineSettings {
+  geminiApiKey: string;
+  aiMode: AiMode;
+}
+
+function loadMachineSettings(): MachineSettings {
   try {
-    const settings = JSON.parse(fs.readFileSync(MACHINE_SETTINGS_FILE, "utf8")) as { geminiApiKey?: unknown };
-    if (typeof settings.geminiApiKey !== "string") {
+    const settings = JSON.parse(fs.readFileSync(MACHINE_SETTINGS_FILE, "utf8")) as {
+      geminiApiKey?: unknown;
+      aiMode?: unknown;
+    };
+    if (settings.geminiApiKey !== undefined && typeof settings.geminiApiKey !== "string") {
       throw new Error(`Invalid Gemini API key setting in ${MACHINE_SETTINGS_FILE}`);
     }
-    return settings.geminiApiKey.trim();
+    if (settings.aiMode !== undefined && settings.aiMode !== "local" && settings.aiMode !== "gemini") {
+      throw new Error(`Invalid AI mode setting in ${MACHINE_SETTINGS_FILE}`);
+    }
+    return {
+      geminiApiKey: typeof settings.geminiApiKey === "string" ? settings.geminiApiKey.trim() : "",
+      aiMode: settings.aiMode === "gemini" ? "gemini" : "local",
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return "";
+      return {
+        geminiApiKey: "",
+        aiMode: process.env.GEMINI_API_KEY?.trim() ? "gemini" : "local",
+      };
     }
-    throw error;
+    console.error(`Could not read ${MACHINE_SETTINGS_FILE}; using local mode defaults.`, error);
+    return {
+      geminiApiKey: "",
+      aiMode: process.env.GEMINI_API_KEY?.trim() ? "gemini" : "local",
+    };
   }
 }
 
-let machineGeminiApiKey = loadMachineGeminiApiKey();
+let machineSettings = loadMachineSettings();
 
 function getGeminiApiKey(): string {
-  return machineGeminiApiKey || process.env.GEMINI_API_KEY?.trim() || "";
+  return machineSettings.geminiApiKey || process.env.GEMINI_API_KEY?.trim() || "";
+}
+
+function getAiMode(): AiMode {
+  return machineSettings.aiMode;
+}
+
+function getMachineAiStatus() {
+  return {
+    configured: Boolean(getGeminiApiKey()),
+    storedOnMachine: Boolean(machineSettings.geminiApiKey),
+    source: machineSettings.geminiApiKey
+      ? "machine" as const
+      : process.env.GEMINI_API_KEY?.trim()
+        ? "environment" as const
+        : "none" as const,
+    aiMode: getAiMode(),
+    localEngines: {
+      ollamaModel: process.env.OLLAMA_MODEL || "qwen2.5:3b",
+      piperConfigured: Boolean(process.env.PIPER_MODEL?.trim()),
+      whisperConfigured: Boolean(process.env.WHISPER_MODEL?.trim()),
+    },
+  };
+}
+
+function saveMachineSettings(settings: MachineSettings): void {
+  fs.mkdirSync(MACHINE_SETTINGS_DIR, { recursive: true, mode: 0o700 });
+  const tempFile = `${MACHINE_SETTINGS_FILE}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tempFile, JSON.stringify(settings), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tempFile, MACHINE_SETTINGS_FILE);
+  } catch (error) {
+    fs.rmSync(tempFile, { force: true });
+    throw error;
+  }
 }
 
 function createAudioAi(): GoogleGenAI {
@@ -77,6 +135,10 @@ function createTextAi(): GoogleGenAI {
 }
 
 const requireGeminiApiKey: RequestHandler = (req, res, next) => {
+  if (getAiMode() === "local") {
+    next();
+    return;
+  }
   if (!getGeminiApiKey()) {
     res.status(401).json({
       error: "សូមបញ្ចូល Gemini API key នៅ Settings ឬកំណត់ GEMINI_API_KEY ក្នុងឯកសារ .env។",
@@ -92,34 +154,22 @@ function isLoopbackRequest(req: Request): boolean {
 }
 
 const requireLoopbackRequest: RequestHandler = (req, res, next) => {
+  if (process.env.VERCEL) {
+    if (req.method === "GET") {
+      next();
+      return;
+    }
+    res.status(403).json({
+      error: "On Vercel, configure GEMINI_API_KEY in Project Settings > Environment Variables. API keys cannot be stored in serverless files.",
+    });
+    return;
+  }
   if (!isLoopbackRequest(req)) {
     res.status(403).json({ error: "Machine API key settings can only be changed from this computer." });
     return;
   }
   next();
 };
-
-function saveMachineGeminiApiKey(apiKey: string): void {
-  fs.mkdirSync(MACHINE_SETTINGS_DIR, { recursive: true, mode: 0o700 });
-  const tempFile = `${MACHINE_SETTINGS_FILE}.${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(tempFile, JSON.stringify({ geminiApiKey: apiKey }), { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tempFile, MACHINE_SETTINGS_FILE);
-  } catch (error) {
-    fs.rmSync(tempFile, { force: true });
-    throw error;
-  }
-}
-
-function removeMachineGeminiApiKey(): void {
-  try {
-    fs.unlinkSync(MACHINE_SETTINGS_FILE);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw error;
-    }
-  }
-}
 
 interface WavInfo {
   durationSec: number;
@@ -267,12 +317,181 @@ function mapGeminiError(error: unknown): { status: number; message: string } {
   };
 }
 
+class LocalServiceError extends Error {
+  constructor(
+    message: string,
+    readonly status: number = 503
+  ) {
+    super(message);
+  }
+}
+
+function mapAiError(error: unknown): { status: number; message: string } {
+  if (error instanceof LocalServiceError) {
+    return { status: error.status, message: error.message };
+  }
+  return mapGeminiError(error);
+}
+
+function getLocalServiceUrl(envName: string, fallback: string): string {
+  const configured = process.env[envName] || fallback;
+  let url: URL;
+  try {
+    url = new URL(configured);
+  } catch {
+    throw new LocalServiceError(`${envName} must be a valid local HTTP URL.`, 500);
+  }
+  if (url.protocol !== "http:" || !["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
+    throw new LocalServiceError(`${envName} must point to localhost; local mode does not send data to remote services.`, 500);
+  }
+  return url.toString().replace(/\/$/, "");
+}
+
+type LocalChatMessage = { role: "system" | "user" | "assistant"; content: string };
+
+async function callOllama(messages: LocalChatMessage[]): Promise<string> {
+  const baseUrl = getLocalServiceUrl("OLLAMA_URL", "http://127.0.0.1:11434");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5 * 60 * 1000);
+  try {
+    const response = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: process.env.OLLAMA_MODEL || "qwen2.5:3b",
+        messages,
+        stream: false,
+      }),
+      signal: controller.signal,
+    });
+    const payload = (await response.json()) as { message?: { content?: string }; error?: string };
+    if (!response.ok) {
+      throw new LocalServiceError(
+        payload.error || "Ollama could not answer. Check that Ollama is running and the configured model is installed."
+      );
+    }
+    const content = payload.message?.content?.trim();
+    if (!content) {
+      throw new LocalServiceError("The local language model returned an empty response.");
+    }
+    return content;
+  } catch (error) {
+    if (error instanceof LocalServiceError) throw error;
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new LocalServiceError("The local language model timed out. Try a smaller model or shorter input.");
+    }
+    throw new LocalServiceError("Cannot connect to Ollama at the configured local address. Start Ollama and install the selected model.");
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function runLocalCommand(executable: string, args: string[], stdinText?: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let stderr = "";
+    const child = spawn(executable, args, { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderr = `${stderr}${chunk}`.slice(-2000);
+    });
+    child.on("error", () => reject(new LocalServiceError(`Cannot start ${path.basename(executable)}. Check its installation and configured path.`)));
+    child.on("close", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new LocalServiceError(
+          stderr.trim() || `${path.basename(executable)} exited with status ${code ?? "unknown"}. Check the configured model and audio format.`
+        ));
+      }
+    });
+    if (stdinText !== undefined) {
+      child.stdin.end(stdinText);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+async function synthesizeWithPiper(text: string): Promise<Buffer> {
+  const modelPath = process.env.PIPER_MODEL?.trim();
+  if (!modelPath) {
+    throw new LocalServiceError("Local TTS is not configured. Install Piper and set PIPER_MODEL in .env.");
+  }
+  if (!fs.existsSync(modelPath)) {
+    throw new LocalServiceError("The configured PIPER_MODEL file was not found.");
+  }
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "my-somleng-piper-"));
+  const outputPath = path.join(tempDir, "speech.wav");
+  try {
+    await runLocalCommand(process.env.PIPER_EXECUTABLE || "piper", ["--model", modelPath, "--output_file", outputPath], text);
+    if (!fs.existsSync(outputPath)) {
+      throw new LocalServiceError("Piper finished without producing a WAV file.");
+    }
+    return fs.readFileSync(outputPath);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function transcribeWithWhisper(audioBase64: string, mimeType: string, languageHint: string): Promise<string> {
+  const modelPath = process.env.WHISPER_MODEL?.trim();
+  if (!modelPath) {
+    throw new LocalServiceError("Local transcription is not configured. Install whisper.cpp and set WHISPER_MODEL in .env.");
+  }
+  if (!fs.existsSync(modelPath)) {
+    throw new LocalServiceError("The configured WHISPER_MODEL file was not found.");
+  }
+
+  const extensionByMime: Record<string, string> = {
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/mp3": ".mp3",
+    "audio/mpeg": ".mp3",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+  };
+  const extension = extensionByMime[mimeType] || ".wav";
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "my-somleng-whisper-"));
+  const audioPath = path.join(tempDir, `input${extension}`);
+  const outputStem = path.join(tempDir, "transcription");
+  try {
+    fs.writeFileSync(audioPath, Buffer.from(audioBase64, "base64"));
+    const args = ["-m", modelPath, "-f", audioPath, "-oj", "-of", outputStem, "-nt"];
+    if (languageHint) args.push("-l", languageHint.split("-")[0]);
+    await runLocalCommand(process.env.WHISPER_EXECUTABLE || "whisper-cli", args);
+    const outputPath = `${outputStem}.json`;
+    if (!fs.existsSync(outputPath)) {
+      throw new LocalServiceError("whisper.cpp finished without producing transcription output.");
+    }
+    const output = JSON.parse(fs.readFileSync(outputPath, "utf8")) as {
+      transcription?: Array<{ text?: unknown }>;
+      text?: unknown;
+    };
+    const text = Array.isArray(output.transcription)
+      ? output.transcription.map((part) => (typeof part.text === "string" ? part.text.trim() : "")).filter(Boolean).join(" ")
+      : typeof output.text === "string" ? output.text.trim() : "";
+    if (!text) {
+      throw new LocalServiceError("The local transcription model returned no text.");
+    }
+    return text;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 function clamp(num: unknown, min: number, max: number, fallback: number): number {
   const n = typeof num === "number" && Number.isFinite(num) ? num : fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
-async function createServer() {
+export async function createServer() {
   const app = express();
   app.use(express.json({ limit: "15mb" }));
 
@@ -281,11 +500,7 @@ async function createServer() {
   });
 
   app.get("/api/settings/api-key", requireLoopbackRequest, (_req, res) => {
-    res.json({
-      configured: Boolean(getGeminiApiKey()),
-      storedOnMachine: Boolean(machineGeminiApiKey),
-      source: machineGeminiApiKey ? "machine" : process.env.GEMINI_API_KEY?.trim() ? "environment" : "none",
-    });
+    res.json(getMachineAiStatus());
   });
 
   app.put("/api/settings/api-key", requireLoopbackRequest, (req, res) => {
@@ -297,9 +512,10 @@ async function createServer() {
     }
 
     try {
-      saveMachineGeminiApiKey(apiKey);
-      machineGeminiApiKey = apiKey;
-      res.json({ configured: true, storedOnMachine: true, source: "machine" });
+      const nextSettings = { ...machineSettings, geminiApiKey: apiKey };
+      saveMachineSettings(nextSettings);
+      machineSettings = nextSettings;
+      res.json(getMachineAiStatus());
     } catch (error) {
       console.error("Could not save machine Gemini API key:", error);
       res.status(500).json({ error: "មិនអាចរក្សាទុក API key លើម៉ាស៊ីននេះបានទេ។" });
@@ -308,16 +524,35 @@ async function createServer() {
 
   app.delete("/api/settings/api-key", requireLoopbackRequest, (_req, res) => {
     try {
-      removeMachineGeminiApiKey();
-      machineGeminiApiKey = "";
-      res.json({
-        configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-        storedOnMachine: false,
-        source: process.env.GEMINI_API_KEY?.trim() ? "environment" : "none",
-      });
+      const nextSettings = { ...machineSettings, geminiApiKey: "" };
+      saveMachineSettings(nextSettings);
+      machineSettings = nextSettings;
+      res.json(getMachineAiStatus());
     } catch (error) {
       console.error("Could not remove machine Gemini API key:", error);
       res.status(500).json({ error: "មិនអាចលុប API key ចេញពីម៉ាស៊ីននេះបានទេ។" });
+    }
+  });
+
+  app.put("/api/settings/ai-mode", requireLoopbackRequest, (req, res) => {
+    const body = req.body as { aiMode?: unknown };
+    if (body.aiMode !== "local" && body.aiMode !== "gemini") {
+      res.status(400).json({ error: "AI mode must be 'local' or 'gemini'." });
+      return;
+    }
+    if (body.aiMode === "gemini" && !getGeminiApiKey()) {
+      res.status(400).json({ error: "Gemini mode needs an API key. Save a key first or select Local AI." });
+      return;
+    }
+
+    try {
+      const nextSettings: MachineSettings = { ...machineSettings, aiMode: body.aiMode };
+      saveMachineSettings(nextSettings);
+      machineSettings = nextSettings;
+      res.json({ aiMode: getAiMode() });
+    } catch (error) {
+      console.error("Could not save AI mode:", error);
+      res.status(500).json({ error: "Could not save AI mode on this machine." });
     }
   });
 
@@ -368,6 +603,25 @@ async function createServer() {
       if (text.length > MAX_SINGLE_TEXT_LENGTH) {
         res.status(400).json({
           error: `អត្ថបទវែងពេក (អតិបរមា ${MAX_SINGLE_TEXT_LENGTH} តួអក្សរ)។`,
+        });
+        return;
+      }
+
+      if (getAiMode() === "local") {
+        const rawWavBuffer = await synthesizeWithPiper(text);
+        const normResult = shouldNormalize
+          ? normalizeWavPcm(rawWavBuffer)
+          : { buffer: rawWavBuffer, normalized: false };
+        const wavBuffer = normResult.buffer;
+        res.json({
+          audioBase64: wavBuffer.toString("base64"),
+          mimeType: "audio/wav",
+          model: "piper-local",
+          voice: "Piper local voice",
+          ...parseWavInfo(wavBuffer),
+          byteSize: wavBuffer.length,
+          normalized: normResult.normalized,
+          qualityPreset,
         });
         return;
       }
@@ -424,13 +678,17 @@ async function createServer() {
       });
     } catch (error) {
       console.error("Single TTS error:", error);
-      const mapped = mapGeminiError(error);
+      const mapped = mapAiError(error);
       res.status(mapped.status).json({ error: mapped.message });
     }
   });
 
   app.post("/api/tts/dialogue", requireGeminiApiKey, async (req, res) => {
     try {
+      if (getAiMode() === "local") {
+        res.status(501).json({ error: "Local Piper mode currently supports single-speaker TTS only. Switch to Gemini mode for dialogue synthesis." });
+        return;
+      }
       const body = req.body as {
         speakers?: unknown;
         lines?: unknown;
@@ -530,13 +788,17 @@ async function createServer() {
       });
     } catch (error) {
       console.error("Dialogue TTS error:", error);
-      const mapped = mapGeminiError(error);
+      const mapped = mapAiError(error);
       res.status(mapped.status).json({ error: mapped.message });
     }
   });
 
   app.post("/api/voice/analyze", requireGeminiApiKey, async (req, res) => {
     try {
+      if (getAiMode() === "local") {
+        res.status(501).json({ error: "Local voice sample analysis is not available. You can still design and save a voice profile manually." });
+        return;
+      }
       const body = req.body as {
         audioBase64?: unknown;
         mimeType?: unknown;
@@ -663,7 +925,7 @@ async function createServer() {
       });
     } catch (error) {
       console.error("Voice analyze error:", error);
-      const mapped = mapGeminiError(error);
+      const mapped = mapAiError(error);
       res.status(mapped.status).json({ error: mapped.message });
     }
   });
@@ -704,6 +966,18 @@ async function createServer() {
 
       const taskInstruction = instructionMap[action] || instructionMap.polish;
 
+      if (getAiMode() === "local") {
+        const resultText = await callOllama([
+          {
+            role: "system",
+            content: "You are a multilingual Khmer and English voiceover script editor. Return only the final script with no headings or explanations.",
+          },
+          { role: "user", content: `${taskInstruction}\n\n---\n${text}` },
+        ]);
+        res.json({ text: resultText, model: process.env.OLLAMA_MODEL || "qwen2.5:3b" });
+        return;
+      }
+
       const interaction = await createTextAi().interactions.create({
         model: "gemini-helium",
         system_instruction:
@@ -721,7 +995,7 @@ async function createServer() {
       res.json({ text: resultText });
     } catch (error) {
       console.error("Script enhance error:", error);
-      const mapped = mapGeminiError(error);
+      const mapped = mapAiError(error);
       res.status(mapped.status).json({ error: mapped.message });
     }
   });
@@ -759,6 +1033,21 @@ async function createServer() {
         .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.text}`)
         .join("\n\n");
 
+      if (getAiMode() === "local") {
+        const reply = await callOllama([
+          {
+            role: "system",
+            content: `${persona} ${langHint} Keep responses concise and natural to speak aloud.`,
+          },
+          ...validMessages.map((message) => ({
+            role: message.role,
+            content: message.text,
+          })),
+        ]);
+        res.json({ reply, model: process.env.OLLAMA_MODEL || "qwen2.5:3b" });
+        return;
+      }
+
       const interaction = await createTextAi().interactions.create({
         model: "gemini-helium",
         system_instruction: `${persona} ${langHint} Keep responses concise and natural to speak aloud.`,
@@ -775,7 +1064,7 @@ async function createServer() {
       res.json({ reply });
     } catch (error) {
       console.error("Agent chat error:", error);
-      const mapped = mapGeminiError(error);
+      const mapped = mapAiError(error);
       res.status(mapped.status).json({ error: mapped.message });
     }
   });
@@ -804,6 +1093,12 @@ async function createServer() {
       const byteLength = Buffer.byteLength(rawBase64, "base64");
       if (byteLength > MAX_SAMPLE_AUDIO_BYTES) {
         res.status(400).json({ error: "ឯកសារសំឡេងធំពេក (អតិបរមា 8 MB)។" });
+        return;
+      }
+
+      if (getAiMode() === "local") {
+        const text = await transcribeWithWhisper(rawBase64, mimeType, langHint);
+        res.json({ text, model: "whisper.cpp-local" });
         return;
       }
 
@@ -836,13 +1131,17 @@ async function createServer() {
       res.json({ text: transcribed, model: "gemini-3.5-transcribe" });
     } catch (error) {
       console.error("Audio transcribe error:", error);
-      const mapped = mapGeminiError(error);
+      const mapped = mapAiError(error);
       res.status(mapped.status).json({ error: mapped.message });
     }
   });
 
   app.post("/api/tts/stream", requireGeminiApiKey, async (req, res) => {
     try {
+      if (getAiMode() === "local") {
+        res.status(501).json({ error: "Live streaming is not available with the configured local Piper command. Use Generate to create a WAV file." });
+        return;
+      }
       const body = req.body as {
         text?: unknown;
         voice?: unknown;
@@ -912,7 +1211,7 @@ async function createServer() {
       res.end();
     } catch (error) {
       console.error("Streaming TTS error:", error);
-      const mapped = mapGeminiError(error);
+      const mapped = mapAiError(error);
       if (!res.headersSent) {
         res.status(mapped.status).json({ error: mapped.message });
       } else {
@@ -920,6 +1219,24 @@ async function createServer() {
         res.end();
       }
     }
+  });
+
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+
+  app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!req.path.startsWith("/api")) {
+      next(error);
+      return;
+    }
+    console.error("API request error:", error);
+    const status = typeof (error as { status?: unknown })?.status === "number"
+      ? (error as { status: number }).status
+      : 500;
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: "The server could not process this API request.",
+    });
   });
 
   const isProd = process.env.NODE_ENV === "production";
@@ -940,14 +1257,23 @@ async function createServer() {
     }
   }
 
-  const port = Number(process.env.PORT || 3000);
-  const host = process.env.HOST || (isProd ? "0.0.0.0" : "127.0.0.1");
-  app.listen(port, host, () => {
-    console.log(`Server listening on http://localhost:${port}`);
-  });
+  return app;
 }
 
-createServer().catch((err) => {
-  console.error("Failed to start server:", err);
-  process.exit(1);
-});
+const isDirectRun = process.argv[1]
+  && path.resolve(process.argv[1]) === __filename;
+
+if (isDirectRun) {
+  createServer()
+    .then((app) => {
+      const port = Number(process.env.PORT || 3000);
+      const host = process.env.HOST || "127.0.0.1";
+      app.listen(port, host, () => {
+        console.log(`Server listening on http://localhost:${port}`);
+      });
+    })
+    .catch((err) => {
+      console.error("Failed to start server:", err);
+      process.exit(1);
+    });
+}

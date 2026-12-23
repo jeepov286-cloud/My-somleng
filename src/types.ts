@@ -110,7 +110,7 @@ export interface AudioClipMetadata {
   speakers?: SpeakerProfile[];
   voiceLabel: string;
   customVoiceName?: string;
-  modelUsed?: TtsModelId;
+  modelUsed?: TtsModelId | "piper-local";
   qualityPreset?: AudioQualityPreset;
   language: string;
   style: string;
@@ -129,6 +129,7 @@ export interface TtsApiResponse {
   audioBase64: string;
   mimeType: string;
   model: string;
+  voice?: string;
   durationSec: number;
   sampleRate: number;
   channels: number;

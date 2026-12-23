@@ -1,4 +1,4 @@
-import { apiFetch } from "./apiClient";
+import { apiFetch, readJsonResponse } from "./apiClient";
 
 /**
  * Progressive Web Audio player for headerless raw L16 PCM (24 kHz, mono, 16-bit LE)
@@ -26,7 +26,7 @@ export async function streamTtsPlayback(params: {
   if (!res.ok || !res.body) {
     let errText = "Could not start live stream.";
     try {
-      const data = (await res.json()) as { error?: string };
+      const data = await readJsonResponse<{ error?: string }>(res);
       if (data.error) errText = data.error;
     } catch {
       // ignore

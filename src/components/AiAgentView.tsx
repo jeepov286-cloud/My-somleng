@@ -13,7 +13,7 @@ import { AGENT_PERSONAS } from "../constants/voices";
 import { getTranslations } from "../i18n/translations";
 import type { AgentMessage, AppLang, CustomVoiceProfile, VoiceId } from "../types";
 import { CREDIT_COSTS } from "../utils/creditsStorage";
-import { apiFetch } from "../utils/apiClient";
+import { apiFetch, readJsonResponse } from "../utils/apiClient";
 
 interface AiAgentViewProps {
   lang: AppLang;
@@ -88,7 +88,7 @@ export function AiAgentView({
           lang,
         }),
       });
-      const data = (await res.json()) as { reply?: string; error?: string };
+      const data = await readJsonResponse<{ reply?: string }>(res);
       if (!res.ok || !data.reply) {
         throw new Error(data.error || "AI Agent error");
       }

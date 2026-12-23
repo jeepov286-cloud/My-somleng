@@ -79,7 +79,7 @@ import { HistoryView } from "./components/HistoryView";
 import { PricingModal } from "./components/PricingModal";
 import { AdminDashboardView } from "./components/AdminDashboardView";
 import { ApiKeySettingsModal } from "./components/ApiKeySettingsModal";
-import { apiFetch } from "./utils/apiClient";
+import { apiFetch, getGeminiApiKeyStatus, readJsonResponse } from "./utils/apiClient";
 
 const MAX_SINGLE_CHARS = 5000;
 const PREFS_KEY = "my_somleng_prefs_v4";
@@ -167,6 +167,7 @@ export default function App() {
   const [showPricing, setShowPricing] = useState(false);
   const [showApiKeySettings, setShowApiKeySettings] = useState(false);
   const [pricingReason, setPricingReason] = useState<string | null>(null);
+  const [aiMode, setAiMode] = useState<"local" | "gemini">("local");
 
   const [clips, setClips] = useState<StoredAudioClip[]>([]);
   const [activeClip, setActiveClip] = useState<StoredAudioClip | null>(null);
@@ -190,6 +191,22 @@ export default function App() {
   useEffect(() => {
     document.documentElement.lang = appLang;
   }, [appLang]);
+
+  useEffect(() => {
+    let isCurrent = true;
+    void getGeminiApiKeyStatus()
+      .then((status) => {
+        if (isCurrent) setAiMode(status.aiMode);
+      })
+      .catch((error: unknown) => {
+        if (isCurrent) {
+          setErrorMessage(error instanceof Error ? error.message : "Could not load AI settings.");
+        }
+      });
+    return () => {
+      isCurrent = false;
+    };
+  }, []);
 
   // Listen to Firebase Auth state
   useEffect(() => {
@@ -276,9 +293,10 @@ export default function App() {
 
   const activeCustomVoice = customVoices.find((c) => c.id === selectedCustomVoiceId) || null;
 
-  const canAfford = (cost: number) => credits.balance >= cost;
+  const canAfford = (cost: number) => aiMode === "local" || credits.balance >= cost;
 
   const handleChargeCredits = (action: CreditAction, label: string) => {
+    if (aiMode === "local") return;
     const cost = CREDIT_COSTS[action];
     setCredits((prev) => {
       const next = deductCredits(prev, action, label);
@@ -360,7 +378,7 @@ export default function App() {
       }),
     });
 
-    const payload = (await response.json()) as Partial<TtsApiResponse> & { error?: string };
+    const payload = await readJsonResponse<Partial<TtsApiResponse>>(response);
     if (!response.ok || !payload.audioBase64) {
       throw new Error(payload.error || "Could not generate audio.");
     }
@@ -376,9 +394,9 @@ export default function App() {
       mode: "single",
       textPreview: trimmed.slice(0, 140),
       fullText: trimmed,
-      voiceLabel: voiceMeta ? `${voiceMeta.labelKm} (${voiceMeta.labelEn})` : effectiveVoice,
+      voiceLabel: payload.voice || (voiceMeta ? `${voiceMeta.labelKm} (${voiceMeta.labelEn})` : effectiveVoice),
       customVoiceName: activeCustomVoice?.name,
-      modelUsed: effectiveModel,
+      modelUsed: payload.model === "piper-local" ? "piper-local" : effectiveModel,
       qualityPreset,
       language,
       style: effectiveStyle,
@@ -481,7 +499,7 @@ export default function App() {
         }),
       });
 
-      const payload = (await response.json()) as Partial<TtsApiResponse> & { error?: string };
+      const payload = await readJsonResponse<Partial<TtsApiResponse>>(response);
       if (!response.ok || !payload.audioBase64) {
         throw new Error(payload.error || "Could not generate dialogue.");
       }
@@ -860,7 +878,7 @@ export default function App() {
                 onTextChange={setText}
                 onLoadSample={handleLoadSample}
                 onGenerate={() => void handleGenerateSingle()}
-                onStreamToggle={() => void handleStreamToggle()}
+                onStreamToggle={aiMode === "gemini" ? () => void handleStreamToggle() : undefined}
                 isStreaming={isStreaming}
                 isGenerating={isGenerating}
                 maxChars={MAX_SINGLE_CHARS}
@@ -1069,7 +1087,14 @@ export default function App() {
         isOpen={showApiKeySettings}
         lang={appLang}
         onClose={() => setShowApiKeySettings(false)}
-        onSaved={() => setShowApiKeySettings(false)}
+        onSaved={() => {
+          setShowApiKeySettings(false);
+          void getGeminiApiKeyStatus()
+            .then((status) => setAiMode(status.aiMode))
+            .catch((error: unknown) => {
+              setErrorMessage(error instanceof Error ? error.message : "Could not load AI settings.");
+            });
+        }}
       />
     </div>
   );

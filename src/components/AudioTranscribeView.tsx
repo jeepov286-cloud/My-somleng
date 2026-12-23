@@ -17,7 +17,7 @@ import { getTranslations } from "../i18n/translations";
 import type { AppLang, CreditAction, TranscribeApiResponse } from "../types";
 import { blobToBase64, downloadBlob } from "../utils/audioDsp";
 import { CREDIT_COSTS } from "../utils/creditsStorage";
-import { apiFetch } from "../utils/apiClient";
+import { apiFetch, readJsonResponse } from "../utils/apiClient";
 
 interface AudioTranscribeViewProps {
   lang: AppLang;
@@ -149,7 +149,7 @@ export function AudioTranscribeView({
           languageHint,
         }),
       });
-      const data = (await res.json()) as Partial<TranscribeApiResponse> & { error?: string };
+      const data = await readJsonResponse<Partial<TranscribeApiResponse>>(res);
       if (!res.ok || !data.text) {
         throw new Error(data.error || "Transcription failed.");
       }

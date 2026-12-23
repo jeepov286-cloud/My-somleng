@@ -15,7 +15,7 @@ import { EXPRESSIVE_TAGS, SINGLE_SAMPLES } from "../constants/voices";
 import { getTranslations } from "../i18n/translations";
 import type { AppLang, ScriptEnhanceAction, TtsModelId } from "../types";
 import { CREDIT_COSTS } from "../utils/creditsStorage";
-import { apiFetch } from "../utils/apiClient";
+import { apiFetch, readJsonResponse } from "../utils/apiClient";
 
 interface SingleSpeakerEditorProps {
   lang: AppLang;
@@ -134,7 +134,7 @@ export function SingleSpeakerEditor({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: trimmed, action }),
       });
-      const data = (await res.json()) as { text?: string; error?: string };
+      const data = await readJsonResponse<{ text?: string }>(res);
       if (!res.ok || !data.text) {
         throw new Error(data.error || "Could not polish script.");
       }

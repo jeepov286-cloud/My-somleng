@@ -5,6 +5,7 @@ import type { AppLang } from "../types";
 import {
   clearGeminiApiKey,
   getGeminiApiKeyStatus,
+  saveAiMode,
   saveGeminiApiKey,
   type GeminiApiKeyStatus,
 } from "../utils/apiClient";
@@ -20,6 +21,7 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
   const t = getTranslations(lang);
   const [apiKey, setApiKey] = useState("");
   const [keyStatus, setKeyStatus] = useState<GeminiApiKeyStatus | null>(null);
+  const [aiMode, setAiMode] = useState<"local" | "gemini">("local");
   const [isVisible, setIsVisible] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -32,7 +34,10 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
     setError(null);
     void getGeminiApiKeyStatus()
       .then((status) => {
-        if (isCurrent) setKeyStatus(status);
+        if (isCurrent) {
+          setKeyStatus(status);
+          setAiMode(status.aiMode);
+        }
       })
       .catch((statusError: unknown) => {
         if (isCurrent) {
@@ -80,6 +85,20 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
     }
   };
 
+  const handleModeChange = async (nextMode: "local" | "gemini") => {
+    setError(null);
+    setIsSaving(true);
+    try {
+      await saveAiMode(nextMode);
+      setAiMode(nextMode);
+      onSaved();
+    } catch (modeError) {
+      setError(modeError instanceof Error ? modeError.message : t.aiModeSaveError);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   return (
     <div
       role="dialog"
@@ -111,6 +130,42 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
         </div>
 
         <form onSubmit={handleSave} className="p-6 space-y-5">
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold">{t.aiModeTitle}</h3>
+            <div className="grid grid-cols-2 gap-2">
+              {(["local", "gemini"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={isLoading || isSaving || (mode === "gemini" && !keyStatus?.configured)}
+                  onClick={() => void handleModeChange(mode)}
+                  className={`rounded-lg border px-3 py-2.5 text-sm font-semibold cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
+                    aiMode === mode
+                      ? "border-[#7C4A2D] bg-[#FAF4EF] text-[#7C4A2D] dark:border-[#C28758] dark:bg-[#2C1F16] dark:text-[#E3C8B0]"
+                      : "border-[#E5DDD5] dark:border-[#3A2B20]"
+                  }`}
+                >
+                  {mode === "local" ? t.aiModeLocal : t.aiModeGemini}
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-[#6B5446] dark:text-[#BFA99A]">
+              {aiMode === "local" ? t.aiModeLocalDescription : t.aiModeGeminiDescription}
+            </p>
+            {aiMode === "local" && keyStatus && (
+              <div className="rounded-lg bg-[#F7F4F0] dark:bg-[#140E0B] px-3.5 py-2.5 text-xs leading-relaxed text-[#6B5446] dark:text-[#BFA99A]">
+                <p>{t.localOllamaModel}: {keyStatus.localEngines.ollamaModel}</p>
+                <p>{t.localPiper}: {keyStatus.localEngines.piperConfigured ? t.localConfigured : t.localNotConfigured}</p>
+                <p>{t.localWhisper}: {keyStatus.localEngines.whisperConfigured ? t.localConfigured : t.localNotConfigured}</p>
+              </div>
+            )}
+          </section>
+
+          <div className="border-t border-[#E5DDD5] dark:border-[#33251D]" />
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold">{t.geminiOptionalKey}</h3>
+            <p className="text-xs text-[#6B5446] dark:text-[#BFA99A]">{t.geminiOptionalDescription}</p>
+          </div>
           {keyStatus?.configured && (
             <p className="rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-sm text-[#166534] dark:border-[#14532D] dark:bg-[#14251A] dark:text-[#86EFAC]">
               {keyStatus.storedOnMachine ? t.apiKeyStored : t.apiKeyFromEnvironment}
@@ -169,7 +224,7 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
             ) : <span />}
             <button
               type="submit"
-            disabled={!apiKey.trim() || isLoading || isSaving}
+              disabled={!apiKey.trim() || isLoading || isSaving}
               className="rounded-lg bg-[#7C4A2D] px-4 py-2 text-sm font-semibold text-white hover:bg-[#633A22] disabled:opacity-50 disabled:cursor-not-allowed dark:bg-[#C28758] dark:text-[#1F1611] dark:hover:bg-[#D0A480] cursor-pointer"
             >
               {t.apiKeySave}
