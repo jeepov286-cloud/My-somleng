@@ -1,8 +1,13 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Eye, EyeOff, KeyRound, Trash2, X } from "lucide-react";
 import { getTranslations } from "../i18n/translations";
 import type { AppLang } from "../types";
-import { clearGeminiApiKey, getGeminiApiKey, saveGeminiApiKey } from "../utils/apiClient";
+import {
+  clearGeminiApiKey,
+  getGeminiApiKeyStatus,
+  saveGeminiApiKey,
+  type GeminiApiKeyStatus,
+} from "../utils/apiClient";
 
 interface ApiKeySettingsModalProps {
   isOpen: boolean;
@@ -14,34 +19,64 @@ interface ApiKeySettingsModalProps {
 export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySettingsModalProps) {
   const t = getTranslations(lang);
   const [apiKey, setApiKey] = useState("");
-  const [hasSavedKey, setHasSavedKey] = useState(() => Boolean(getGeminiApiKey()));
+  const [keyStatus, setKeyStatus] = useState<GeminiApiKeyStatus | null>(null);
   const [isVisible, setIsVisible] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let isCurrent = true;
+    setIsLoading(true);
+    setError(null);
+    void getGeminiApiKeyStatus()
+      .then((status) => {
+        if (isCurrent) setKeyStatus(status);
+      })
+      .catch((statusError: unknown) => {
+        if (isCurrent) {
+          setError(statusError instanceof Error ? statusError.message : t.apiKeyLoadError);
+        }
+      })
+      .finally(() => {
+        if (isCurrent) setIsLoading(false);
+      });
+    return () => {
+      isCurrent = false;
+    };
+  }, [isOpen, t.apiKeyLoadError]);
 
   if (!isOpen) return null;
 
-  const handleSave = (event: FormEvent<HTMLFormElement>) => {
+  const handleSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError(null);
+    setIsSaving(true);
     try {
-      saveGeminiApiKey(apiKey);
+      const status = await saveGeminiApiKey(apiKey);
       setApiKey("");
-      setHasSavedKey(true);
+      setKeyStatus(status);
       onSaved();
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : t.apiKeySaveError);
+    } finally {
+      setIsSaving(false);
     }
   };
 
-  const handleRemove = () => {
+  const handleRemove = async () => {
     setError(null);
+    setIsSaving(true);
     try {
-      clearGeminiApiKey();
+      const status = await clearGeminiApiKey();
       setApiKey("");
-      setHasSavedKey(false);
+      setKeyStatus(status);
       onSaved();
     } catch (removeError) {
       setError(removeError instanceof Error ? removeError.message : t.apiKeyRemoveError);
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -76,9 +111,9 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
         </div>
 
         <form onSubmit={handleSave} className="p-6 space-y-5">
-          {hasSavedKey && (
+          {keyStatus?.configured && (
             <p className="rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-sm text-[#166534] dark:border-[#14532D] dark:bg-[#14251A] dark:text-[#86EFAC]">
-              {t.apiKeyStored}
+              {keyStatus.storedOnMachine ? t.apiKeyStored : t.apiKeyFromEnvironment}
             </p>
           )}
 
@@ -93,8 +128,9 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
                 autoComplete="off"
                 spellCheck={false}
                 value={apiKey}
+                disabled={isLoading || isSaving}
                 onChange={(event) => setApiKey(event.target.value)}
-                placeholder={hasSavedKey ? t.apiKeyReplacePlaceholder : t.apiKeyPlaceholder}
+                placeholder={keyStatus?.configured ? t.apiKeyReplacePlaceholder : t.apiKeyPlaceholder}
                 className="min-w-0 flex-1 rounded-lg border border-[#D8C6B8] dark:border-[#4A3629] bg-white dark:bg-[#140E0B] px-3 py-2.5 text-sm outline-none focus:border-[#7C4A2D] dark:focus:border-[#D0A480]"
               />
               <button
@@ -120,10 +156,11 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
           )}
 
           <div className="flex flex-wrap justify-between gap-3">
-            {hasSavedKey ? (
+            {keyStatus?.storedOnMachine ? (
               <button
                 type="button"
-                onClick={handleRemove}
+                onClick={() => void handleRemove()}
+                disabled={isSaving}
                 className="inline-flex items-center gap-2 rounded-lg border border-[#FECACA] px-3.5 py-2 text-sm font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] dark:border-[#7F1D1D] dark:text-[#FCA5A5] dark:hover:bg-[#3A1717] cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
@@ -132,7 +169,7 @@ export function ApiKeySettingsModal({ isOpen, lang, onClose, onSaved }: ApiKeySe
             ) : <span />}
             <button
               type="submit"
-              disabled={!apiKey.trim()}
+            disabled={!apiKey.trim() || isLoading || isSaving}
               className="rounded-lg bg-[#7C4A2D] px-4 py-2 text-sm font-semibold text-white hover:bg-[#633A22] disabled:opacity-50 disabled:cursor-not-allowed dark:bg-[#C28758] dark:text-[#1F1611] dark:hover:bg-[#D0A480] cursor-pointer"
             >
               {t.apiKeySave}

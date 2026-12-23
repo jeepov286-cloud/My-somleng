@@ -2,6 +2,7 @@ import "dotenv/config";
 import express, { type Request, type RequestHandler } from "express";
 import path from "path";
 import fs from "fs";
+import os from "os";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
 
@@ -28,14 +29,33 @@ const MAX_SINGLE_TEXT_LENGTH = 5000;
 const MAX_DIALOGUE_LINES = 40;
 const MAX_LINE_TEXT_LENGTH = 1000;
 const MAX_SAMPLE_AUDIO_BYTES = 8 * 1024 * 1024; // 8MB decoded
+const MACHINE_SETTINGS_DIR = path.join(os.homedir(), ".my-somleng");
+const MACHINE_SETTINGS_FILE = path.join(MACHINE_SETTINGS_DIR, "settings.json");
 
-function getGeminiApiKey(req: Request): string {
-  return req.get("X-Gemini-API-Key")?.trim() || process.env.GEMINI_API_KEY?.trim() || "";
+function loadMachineGeminiApiKey(): string {
+  try {
+    const settings = JSON.parse(fs.readFileSync(MACHINE_SETTINGS_FILE, "utf8")) as { geminiApiKey?: unknown };
+    if (typeof settings.geminiApiKey !== "string") {
+      throw new Error(`Invalid Gemini API key setting in ${MACHINE_SETTINGS_FILE}`);
+    }
+    return settings.geminiApiKey.trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return "";
+    }
+    throw error;
+  }
 }
 
-function createAudioAi(req: Request): GoogleGenAI {
+let machineGeminiApiKey = loadMachineGeminiApiKey();
+
+function getGeminiApiKey(): string {
+  return machineGeminiApiKey || process.env.GEMINI_API_KEY?.trim() || "";
+}
+
+function createAudioAi(): GoogleGenAI {
   return new GoogleGenAI({
-    apiKey: getGeminiApiKey(req),
+    apiKey: getGeminiApiKey(),
     apiVersion: "v1beta",
     httpOptions: {
       headers: {
@@ -45,9 +65,9 @@ function createAudioAi(req: Request): GoogleGenAI {
   });
 }
 
-function createTextAi(req: Request): GoogleGenAI {
+function createTextAi(): GoogleGenAI {
   return new GoogleGenAI({
-    apiKey: getGeminiApiKey(req),
+    apiKey: getGeminiApiKey(),
     httpOptions: {
       headers: {
         "User-Agent": "aistudio-build",
@@ -57,7 +77,7 @@ function createTextAi(req: Request): GoogleGenAI {
 }
 
 const requireGeminiApiKey: RequestHandler = (req, res, next) => {
-  if (!getGeminiApiKey(req)) {
+  if (!getGeminiApiKey()) {
     res.status(401).json({
       error: "សូមបញ្ចូល Gemini API key នៅ Settings ឬកំណត់ GEMINI_API_KEY ក្នុងឯកសារ .env។",
     });
@@ -65,6 +85,41 @@ const requireGeminiApiKey: RequestHandler = (req, res, next) => {
   }
   next();
 };
+
+function isLoopbackRequest(req: Request): boolean {
+  const address = req.socket.remoteAddress;
+  return address === "127.0.0.1" || address === "::1" || Boolean(address?.match(/^::ffff:127(?:\.\d{1,3}){3}$/));
+}
+
+const requireLoopbackRequest: RequestHandler = (req, res, next) => {
+  if (!isLoopbackRequest(req)) {
+    res.status(403).json({ error: "Machine API key settings can only be changed from this computer." });
+    return;
+  }
+  next();
+};
+
+function saveMachineGeminiApiKey(apiKey: string): void {
+  fs.mkdirSync(MACHINE_SETTINGS_DIR, { recursive: true, mode: 0o700 });
+  const tempFile = `${MACHINE_SETTINGS_FILE}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tempFile, JSON.stringify({ geminiApiKey: apiKey }), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tempFile, MACHINE_SETTINGS_FILE);
+  } catch (error) {
+    fs.rmSync(tempFile, { force: true });
+    throw error;
+  }
+}
+
+function removeMachineGeminiApiKey(): void {
+  try {
+    fs.unlinkSync(MACHINE_SETTINGS_FILE);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
 
 interface WavInfo {
   durationSec: number;
@@ -225,6 +280,47 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  app.get("/api/settings/api-key", requireLoopbackRequest, (_req, res) => {
+    res.json({
+      configured: Boolean(getGeminiApiKey()),
+      storedOnMachine: Boolean(machineGeminiApiKey),
+      source: machineGeminiApiKey ? "machine" : process.env.GEMINI_API_KEY?.trim() ? "environment" : "none",
+    });
+  });
+
+  app.put("/api/settings/api-key", requireLoopbackRequest, (req, res) => {
+    const body = req.body as { apiKey?: unknown };
+    const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+    if (!apiKey || apiKey.length > 512) {
+      res.status(400).json({ error: "សូមបញ្ចូល Gemini API key ត្រឹមត្រូវ។" });
+      return;
+    }
+
+    try {
+      saveMachineGeminiApiKey(apiKey);
+      machineGeminiApiKey = apiKey;
+      res.json({ configured: true, storedOnMachine: true, source: "machine" });
+    } catch (error) {
+      console.error("Could not save machine Gemini API key:", error);
+      res.status(500).json({ error: "មិនអាចរក្សាទុក API key លើម៉ាស៊ីននេះបានទេ។" });
+    }
+  });
+
+  app.delete("/api/settings/api-key", requireLoopbackRequest, (_req, res) => {
+    try {
+      removeMachineGeminiApiKey();
+      machineGeminiApiKey = "";
+      res.json({
+        configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        storedOnMachine: false,
+        source: process.env.GEMINI_API_KEY?.trim() ? "environment" : "none",
+      });
+    } catch (error) {
+      console.error("Could not remove machine Gemini API key:", error);
+      res.status(500).json({ error: "មិនអាចលុប API key ចេញពីម៉ាស៊ីននេះបានទេ។" });
+    }
+  });
+
   app.get("/api/audio/engines", (_req, res) => {
     res.json({
       engines: [
@@ -294,7 +390,7 @@ async function createServer() {
         inputBlock.annotations = [{ type: "speech_metadata", style }];
       }
 
-      const interaction = await createAudioAi(req).interactions.create({
+      const interaction = await createAudioAi().interactions.create({
         model,
         input: [inputBlock],
         response_format: { type: "audio" },
@@ -398,7 +494,7 @@ async function createServer() {
         return;
       }
 
-      const interaction = await createAudioAi(req).interactions.create({
+      const interaction = await createAudioAi().interactions.create({
         model: "gemini-3.8-flash-tts",
         input: inputBlocks,
         response_format: { type: "audio" },
@@ -461,7 +557,7 @@ async function createServer() {
         return;
       }
 
-      const interaction = await createTextAi(req).interactions.create({
+      const interaction = await createTextAi().interactions.create({
         model: "gemini-helium",
         input: [
           {
@@ -608,7 +704,7 @@ async function createServer() {
 
       const taskInstruction = instructionMap[action] || instructionMap.polish;
 
-      const interaction = await createTextAi(req).interactions.create({
+      const interaction = await createTextAi().interactions.create({
         model: "gemini-helium",
         system_instruction:
           "You are an expert multilingual broadcast script editor specializing in Khmer and English voiceovers. Output only the final ready-to-read script text with zero markdown fences, zero headings, and zero commentary.",
@@ -663,7 +759,7 @@ async function createServer() {
         .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.text}`)
         .join("\n\n");
 
-      const interaction = await createTextAi(req).interactions.create({
+      const interaction = await createTextAi().interactions.create({
         model: "gemini-helium",
         system_instruction: `${persona} ${langHint} Keep responses concise and natural to speak aloud.`,
         input: `${transcriptInput}\n\nAssistant:`,
@@ -715,7 +811,7 @@ async function createServer() {
         ? `Transcribe this audio accurately in its spoken language (hint: ${langHint}). Return only the clean transcription with proper punctuation.`
         : "Transcribe this audio accurately in its spoken language (Khmer, English, or other). Return only the clean transcription with proper punctuation.";
 
-      const interaction = await createAudioAi(req).interactions.create({
+      const interaction = await createAudioAi().interactions.create({
         model: "gemini-3.5-transcribe",
         input: [
           {
@@ -790,7 +886,7 @@ async function createServer() {
       res.setHeader("Connection", "keep-alive");
       res.flushHeaders?.();
 
-      const stream = await createAudioAi(req).interactions.create({
+      const stream = await createAudioAi().interactions.create({
         model: "gemini-3.8-flash-lite-tts",
         input: [inputBlock],
         response_format: { type: "audio" },
