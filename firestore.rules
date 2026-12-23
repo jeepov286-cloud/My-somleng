@@ -1,0 +1,258 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Strict verified owner-email admin RBAC (never trusts client-supplied role flags)
+    function isAdmin() {
+      return isVerified() && request.auth.token.email == 'rothnarak12@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_.-]+$');
+    }
+
+    function isValidUserCreate(userId) {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'plan',
+          'creditsBalance',
+          'totalCreditsUsed',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'plan',
+          'creditsBalance',
+          'totalCreditsUsed',
+          'disabled',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.email == request.auth.token.email
+        && data.displayName is string
+        && data.displayName.size() <= 80
+        && data.plan == 'free'
+        && data.creditsBalance is number
+        && data.creditsBalance >= 0
+        && data.creditsBalance <= 1000
+        && data.totalCreditsUsed is number
+        && data.totalCreditsUsed == 0
+        && (!('disabled' in data) || data.disabled == false)
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserUpdateByOwner(userId) {
+      let data = request.resource.data;
+      let prev = resource.data;
+      let changed = data.diff(prev).affectedKeys();
+      return changed.hasOnly(['displayName', 'plan', 'creditsBalance', 'totalCreditsUsed', 'updatedAt'])
+        && data.uid == prev.uid
+        && data.uid == userId
+        && data.email == prev.email
+        && data.createdAt == prev.createdAt
+        && (!('disabled' in prev) || prev.disabled != true)
+        && data.displayName is string
+        && data.displayName.size() <= 80
+        && data.plan in ['free', 'creator', 'pro']
+        && data.creditsBalance is number
+        && data.creditsBalance >= 0
+        && data.creditsBalance <= 100000
+        && data.totalCreditsUsed is number
+        && data.totalCreditsUsed >= 0
+        && data.totalCreditsUsed <= 1000000
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserUpdateByAdmin(userId) {
+      let data = request.resource.data;
+      let prev = resource.data;
+      let changed = data.diff(prev).affectedKeys();
+      return changed.hasOnly(['displayName', 'plan', 'creditsBalance', 'disabled', 'updatedAt'])
+        && data.uid == prev.uid
+        && data.uid == userId
+        && data.email == prev.email
+        && data.createdAt == prev.createdAt
+        && data.displayName is string
+        && data.displayName.size() <= 80
+        && data.plan in ['free', 'creator', 'pro']
+        && data.creditsBalance is number
+        && data.creditsBalance >= 0
+        && data.creditsBalance <= 1000000
+        && (!('disabled' in data) || data.disabled is bool)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidCreditLogCreate(userId) {
+      let data = request.resource.data;
+      return data.keys().hasAll(['uid', 'action', 'delta', 'label', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'action', 'delta', 'label', 'createdAt'])
+        && data.uid == userId
+        && (data.uid == request.auth.uid || isAdmin())
+        && data.action in [
+          'single_lite',
+          'single_studio',
+          'dialogue',
+          'voice_analyze',
+          'script_enhance',
+          'agent_chat',
+          'transcribe',
+          'tts_stream',
+          'plan_topup'
+        ]
+        && data.delta is number
+        && data.delta >= -500
+        && data.delta <= 100000
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 120
+        && data.createdAt == request.time;
+    }
+
+    function isValidCustomVoice(userId, isCreate) {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'uid',
+          'name',
+          'baseVoice',
+          'language',
+          'stylePrompt',
+          'descriptionKm',
+          'source',
+          'traits',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'name',
+          'baseVoice',
+          'language',
+          'stylePrompt',
+          'descriptionKm',
+          'source',
+          'sourceFileName',
+          'sampleTranscript',
+          'traits',
+          'createdAt'
+        ])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.baseVoice in ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']
+        && data.language is string
+        && data.language.size() >= 2
+        && data.language.size() <= 20
+        && data.stylePrompt is string
+        && data.stylePrompt.size() <= 600
+        && data.descriptionKm is string
+        && data.descriptionKm.size() <= 500
+        && data.source in ['recorded', 'uploaded', 'designed']
+        && (!('sourceFileName' in data) || (data.sourceFileName is string && data.sourceFileName.size() <= 160))
+        && (!('sampleTranscript' in data) || (data.sampleTranscript is string && data.sampleTranscript.size() <= 1000))
+        && data.traits is map
+        && data.traits.size() <= 12
+        && (isCreate ? data.createdAt == request.time : data.createdAt == resource.data.createdAt);
+    }
+
+    function isValidSiteSettings() {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'defaultCredits',
+          'announcementKm',
+          'announcementEn',
+          'announcementEnabled',
+          'maintenanceMode',
+          'allowClone',
+          'allowTranscribe',
+          'allowAgent',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'defaultCredits',
+          'announcementKm',
+          'announcementEn',
+          'announcementEnabled',
+          'maintenanceMode',
+          'allowClone',
+          'allowTranscribe',
+          'allowAgent',
+          'updatedAt'
+        ])
+        && data.defaultCredits is number
+        && data.defaultCredits >= 0
+        && data.defaultCredits <= 10000
+        && data.announcementKm is string
+        && data.announcementKm.size() <= 300
+        && data.announcementEn is string
+        && data.announcementEn.size() <= 300
+        && data.announcementEnabled is bool
+        && data.maintenanceMode is bool
+        && data.allowClone is bool
+        && data.allowTranscribe is bool
+        && data.allowAgent is bool
+        && data.updatedAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isOwner(userId) && isVerified() && isValidId(userId) && isValidUserCreate(userId);
+      allow update: if isValidId(userId) && isVerified() && (
+        (isOwner(userId) && isValidUserUpdateByOwner(userId))
+        || (isAdmin() && isValidUserUpdateByAdmin(userId))
+      );
+      allow delete: if false;
+
+      match /creditLogs/{logId} {
+        allow get, list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) && isValidId(logId) && isVerified() && (isOwner(userId) || isAdmin()) && isValidCreditLogCreate(userId);
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(logId) && isVerified() && isOwner(userId);
+      }
+
+      match /customVoices/{voiceId} {
+        allow get, list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isOwner(userId) && isVerified() && isValidId(userId) && isValidId(voiceId) && isValidCustomVoice(userId, true);
+        allow update: if isOwner(userId) && isVerified() && isValidId(userId) && isValidId(voiceId) && isValidCustomVoice(userId, false);
+        allow delete: if isOwner(userId) && isVerified() && isValidId(userId) && isValidId(voiceId);
+      }
+    }
+
+    match /appSettings/{settingId} {
+      allow get: if isSignedIn() && settingId == 'config';
+      allow list: if false;
+      allow create, update: if isAdmin() && settingId == 'config' && isValidSiteSettings();
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "My-Somleng",
+  "description": "My-Somleng — ស្ទូឌីយោ AI សំឡេងគុណភាព HD គាំទ្រប្រែអក្សរជាសំឡេង, សន្ទនាពីរនាក់, Clone ស្ទីលសំឡេង, បំប្លែងសំឡេងជាអក្សរ (Transcribe) និង AI Agent។",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

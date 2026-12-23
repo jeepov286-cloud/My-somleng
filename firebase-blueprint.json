@@ -1,0 +1,148 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "User Account & Credits",
+      "description": "Private user account profile, active plan, account status, and credit balance synced per authenticated owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address (PII, owner/admin read only)."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name chosen by the user."
+        },
+        "plan": {
+          "type": "string",
+          "enum": ["free", "creator", "pro"],
+          "description": "Current subscription plan tier."
+        },
+        "creditsBalance": {
+          "type": "number",
+          "description": "Remaining credits balance (starts at 1000 for new free accounts)."
+        },
+        "totalCreditsUsed": {
+          "type": "number",
+          "description": "Cumulative credits spent across voice studio actions."
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "Admin-managed flag indicating whether the account is suspended."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when account was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest account update."
+        }
+      },
+      "required": ["uid", "email", "displayName", "plan", "creditsBalance", "totalCreditsUsed", "createdAt", "updatedAt"]
+    },
+    "CreditLog": {
+      "title": "Credit Usage Log",
+      "description": "Append-only ledger of credit deductions and demo plan upgrades.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "action": {
+          "type": "string",
+          "enum": [
+            "single_lite",
+            "single_studio",
+            "dialogue",
+            "voice_analyze",
+            "script_enhance",
+            "agent_chat",
+            "transcribe",
+            "tts_stream",
+            "plan_topup"
+          ]
+        },
+        "delta": { "type": "number" },
+        "label": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "action", "delta", "label", "createdAt"]
+    },
+    "CustomVoice": {
+      "title": "Custom Voice Profile",
+      "description": "Saved AI voice design parameters (no raw audio blobs stored in Firestore).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "name": { "type": "string" },
+        "baseVoice": {
+          "type": "string",
+          "enum": ["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]
+        },
+        "language": { "type": "string" },
+        "stylePrompt": { "type": "string" },
+        "descriptionKm": { "type": "string" },
+        "source": {
+          "type": "string",
+          "enum": ["recorded", "uploaded", "designed"]
+        },
+        "sourceFileName": { "type": "string" },
+        "sampleTranscript": { "type": "string" },
+        "traits": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "baseVoice", "language", "stylePrompt", "descriptionKm", "source", "traits", "createdAt"]
+    },
+    "SiteSettings": {
+      "title": "Website Settings",
+      "description": "Global site configuration managed exclusively by verified Admin accounts.",
+      "type": "object",
+      "properties": {
+        "defaultCredits": { "type": "number" },
+        "announcementKm": { "type": "string" },
+        "announcementEn": { "type": "string" },
+        "announcementEnabled": { "type": "boolean" },
+        "maintenanceMode": { "type": "boolean" },
+        "allowClone": { "type": "boolean" },
+        "allowTranscribe": { "type": "boolean" },
+        "allowAgent": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "defaultCredits",
+        "announcementKm",
+        "announcementEn",
+        "announcementEnabled",
+        "maintenanceMode",
+        "allowClone",
+        "allowTranscribe",
+        "allowAgent",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Owner-only user profile, plan, and credit balance. Verified admin can list and manage."
+    },
+    "/users/{userId}/creditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/CreditLog" },
+      "description": "Owner-only append-only credit history entries (admin can read/grant)."
+    },
+    "/users/{userId}/customVoices/{voiceId}": {
+      "schema": { "$ref": "#/entities/CustomVoice" },
+      "description": "Owner-only saved custom voice design profiles (no audio blobs)."
+    },
+    "/appSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Publicly readable (authenticated) website settings managed strictly by verified admin."
+    }
+  }
+}
